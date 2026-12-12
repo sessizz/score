@@ -1,11 +1,9 @@
 // Yedek: kullanıcının verisini (veya yöneticiye tüm veritabanını) .zip olarak hazırlar.
-// Dış bağımlılık yok: küçük bir ZIP yazıcı (zlib ile sıkıştırma) içerir.
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
+// Dış ZIP bağımlılığı yok: yerleşik zlib ile sıkıştırma yapar.
 const zlib = require('zlib');
 const db = require('./db');
-const teams = require('./teams');
+const storage = require('./storage');
+const { isAdmin } = require('./auth');
 
 // ---- Minimal ZIP yazıcı ----
 const CRC_TABLE = (() => {
@@ -32,7 +30,6 @@ function dosDateTime(d) {
 
 const STORED_EXT = /\.(png|jpe?g|webp|zip|gz)$/i;
 
-// entries: [{ name, data: Buffer }]
 function createZip(entries, when = new Date()) {
   const { time, date } = dosDateTime(when);
   const locals = [];
@@ -53,7 +50,7 @@ function createZip(entries, when = new Date()) {
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
-    local.writeUInt16LE(0x0800, 6); // UTF-8 dosya adı
+    local.writeUInt16LE(0x0800, 6);
     local.writeUInt16LE(method, 8);
     local.writeUInt16LE(time, 10);
     local.writeUInt16LE(date, 12);
@@ -93,54 +90,44 @@ function createZip(entries, when = new Date()) {
 }
 
 // ---- Yedek içeriği ----
-const { isAdmin } = require('./auth');
-
-function readLogoFile(filename) {
+async function readLogoFile(filename) {
   if (!filename) return null;
-  const safe = path.basename(filename);
-  const p = path.join(teams.LOGOS_DIR, safe);
   try {
-    return fs.existsSync(p) ? { name: safe, data: fs.readFileSync(p) } : null;
+    const item = await storage.getLogo(filename);
+    return item ? { name: item.name, data: item.buffer } : null;
   } catch (e) {
     return null;
   }
 }
 
-function collectUserData(user) {
-  const boards = db.getBoardsByUser(user.id)
-    .map((b) => db.getBoardFromDb(b.id))
-    .filter(Boolean);
-  const userTeams = db.getTeamsForUser(user.id).filter((t) => t.userId === user.id && !t.isDefault);
+async function collectUserData(user) {
+  const summaries = await db.getBoardsByUser(user.id);
+  const boards = (await Promise.all(summaries.map((b) => db.getBoardFromDb(b.id)))).filter(Boolean);
+  const allTeams = await db.getTeamsForUser(user.id);
+  const userTeams = allTeams.filter((t) => t.userId === user.id && !t.isDefault);
   return { boards, userTeams };
 }
 
-function snapshotDatabase() {
-  const tmp = path.join(os.tmpdir(), `skorboard-${process.pid}-${Date.now()}.db`);
-  try {
-    db.db.exec(`VACUUM INTO '${tmp.replace(/'/g, "''")}'`);
-    return fs.readFileSync(tmp);
-  } finally {
-    try { fs.unlinkSync(tmp); } catch (e) {}
-  }
-}
-
-function summary(user) {
+async function summary(user) {
   const admin = isAdmin(user);
-  const { boards, userTeams } = collectUserData(user);
+  const { boards, userTeams } = await collectUserData(user);
   let logoFiles = 0;
   if (admin) {
-    try { logoFiles = fs.readdirSync(teams.LOGOS_DIR).length; } catch (e) {}
+    try {
+      const all = await storage.listLogos();
+      logoFiles = all.length;
+    } catch (e) {}
   } else {
-    logoFiles = userTeams.filter((t) => readLogoFile(t.filename)).length;
+    logoFiles = userTeams.filter((t) => Boolean(t.filename)).length;
   }
   return { mode: admin ? 'admin' : 'user', boards: boards.length, teams: userTeams.length, logoFiles };
 }
 
-function createBackup(user) {
+async function createBackup(user) {
   const admin = isAdmin(user);
   const now = new Date();
   const stamp = now.toISOString().slice(0, 10);
-  const { boards, userTeams } = collectUserData(user);
+  const { boards, userTeams } = await collectUserData(user);
   const entries = [];
 
   const meta = {
@@ -157,17 +144,21 @@ function createBackup(user) {
   });
 
   if (admin) {
-    entries.push({ name: 'scoreboard.db', data: snapshotDatabase() });
+    const fullExport = await db.exportAllTablesForBackup();
+    entries.push({
+      name: 'veritabani-tam.json',
+      data: Buffer.from(JSON.stringify({ exportedAt: now.toISOString(), ...fullExport }, null, 2), 'utf8')
+    });
     let files = [];
-    try { files = fs.readdirSync(teams.LOGOS_DIR); } catch (e) {}
+    try { files = await storage.listLogos(); } catch (e) {}
     for (const f of files) {
-      const item = readLogoFile(f);
+      const item = await readLogoFile(f);
       if (item) entries.push({ name: `logos/${item.name}`, data: item.data });
     }
   } else {
     const seen = new Set();
     for (const t of userTeams) {
-      const item = readLogoFile(t.filename);
+      const item = await readLogoFile(t.filename);
       if (item && !seen.has(item.name)) {
         seen.add(item.name);
         entries.push({ name: `logos/${item.name}`, data: item.data });
@@ -177,14 +168,14 @@ function createBackup(user) {
 
   const readme = admin
     ? [
-        'VOLEYBOL SKORBOARD - TAM YEDEK',
+        'VOLEYBOL SKORBOARD - TAM YEDEK (Neon Postgres + Object Storage)',
         `Tarih: ${now.toISOString()}`,
         '',
-        'scoreboard.db : Tum veritabani (kullanicilar, maclar, takimlar). Gizli bilgiler (sifre ozetleri) icerir, guvenli saklayin.',
-        'logos/        : Yuklenen takim logolari.',
-        'yedek.json    : Sizin hesabiniza ait maclar ve takimlar (okunabilir kopya).',
+        'veritabani-tam.json : Tum kullanicilar (sifre ozetleri haric), maclar ve takimlar.',
+        'logos/              : Neon Object Storage uzerindeki yuklenen takim logolari.',
+        'yedek.json          : Sizin hesabiniza ait maclar ve takimlar (okunabilir kopya).',
         '',
-        'Geri yukleme: uygulamayi durdurun, scoreboard.db dosyasini /app/data/scoreboard.db olarak, logos klasorunu /app/data/logos olarak koyun.'
+        'Not: Neon Console uzerinden Instant Restore (Point-in-Time Recovery) ile de anlik geri donus yapabilirsiniz.'
       ]
     : [
         'VOLEYBOL SKORBOARD - KULLANICI YEDEGI',

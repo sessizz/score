@@ -17,23 +17,14 @@ function isAdmin(user) {
   return Boolean(user && user.email && getAdminEmails().includes(String(user.email).toLowerCase()));
 }
 
-/**
- * Hash password with salt using scrypt
- */
 function hashPassword(password, salt) {
   return crypto.scryptSync(password, salt, 64).toString('hex');
 }
 
-/**
- * Generate a random 6-digit verification code
- */
 function generateVerificationCode() {
   return Math.floor(100000 + Math.random() * 900000).toString();
 }
 
-/**
- * Parse cookies from request header
- */
 function parseCookies(cookieHeader) {
   const list = {};
   if (!cookieHeader) return list;
@@ -47,33 +38,28 @@ function parseCookies(cookieHeader) {
   return list;
 }
 
-/**
- * Serialize session cookie
- */
-function createSessionCookie(token, maxAgeDays = 30) {
-  const maxAge = maxAgeDays * 24 * 60 * 60;
-  return `sid=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
+function secureCookieFlag() {
+  const isHttps = (process.env.APP_URL || '').startsWith('https://') || Boolean(process.env.K_SERVICE);
+  return isHttps ? '; Secure' : '';
 }
 
-// While an admin is signed in as another user, their own session token waits in this cookie
+function createSessionCookie(token, maxAgeDays = 30) {
+  const maxAge = Math.round(maxAgeDays * 24 * 60 * 60);
+  return `sid=${token}; Path=/; HttpOnly; SameSite=Lax${secureCookieFlag()}; Max-Age=${maxAge}`;
+}
+
 function createAdminReturnCookie(token) {
-  return `admin_sid=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${12 * 60 * 60}`;
+  return `admin_sid=${token}; Path=/; HttpOnly; SameSite=Lax${secureCookieFlag()}; Max-Age=${12 * 60 * 60}`;
 }
 
 function createClearAdminReturnCookie() {
-  return `admin_sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+  return `admin_sid=; Path=/; HttpOnly; SameSite=Lax${secureCookieFlag()}; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
 }
 
-/**
- * Serialize clear session cookie
- */
 function createClearCookie() {
-  return `sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+  return `sid=; Path=/; HttpOnly; SameSite=Lax${secureCookieFlag()}; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
 }
 
-/**
- * Register a new user
- */
 async function register(email, password) {
   if (!email || !email.includes('@')) {
     throw new Error('Geçerli bir e-posta adresi giriniz.');
@@ -83,16 +69,15 @@ async function register(email, password) {
   }
 
   const cleanEmail = email.toLowerCase().trim();
-  const existing = db.getUserByEmail(cleanEmail);
+  const existing = await db.getUserByEmail(cleanEmail);
 
   if (existing) {
     if (existing.is_verified) {
       throw new Error('Bu e-posta adresi zaten kullanımda.');
     }
-    // Existing but not verified: update verification code and resend email
     const code = generateVerificationCode();
-    const expiresAt = Date.now() + 15 * 60 * 1000; // 15 mins
-    db.updateVerificationCode(existing.id, code, expiresAt);
+    const expiresAt = Date.now() + 15 * 60 * 1000;
+    await db.updateVerificationCode(existing.id, code, expiresAt);
     await mailer.sendVerificationEmail(cleanEmail, code);
     return {
       success: true,
@@ -107,7 +92,7 @@ async function register(email, password) {
   const verificationCode = generateVerificationCode();
   const verificationExpiresAt = Date.now() + 15 * 60 * 1000;
 
-  db.createUser({
+  await db.createUser({
     id,
     email: cleanEmail,
     passwordHash,
@@ -116,7 +101,6 @@ async function register(email, password) {
     verificationExpiresAt
   });
 
-  // Send verification email via Resend
   await mailer.sendVerificationEmail(cleanEmail, verificationCode);
 
   return {
@@ -126,16 +110,13 @@ async function register(email, password) {
   };
 }
 
-/**
- * Verify user email with 6-digit code
- */
 async function verify(email, code) {
   if (!email || !code) {
     throw new Error('E-posta ve doğrulama kodu zorunludur.');
   }
 
   const cleanEmail = email.toLowerCase().trim();
-  const user = db.getUserByEmail(cleanEmail);
+  const user = await db.getUserByEmail(cleanEmail);
 
   if (!user) {
     throw new Error('Kullanıcı bulunamadı.');
@@ -146,8 +127,7 @@ async function verify(email, code) {
   }
 
   if (user.is_verified) {
-    // Already verified, just log in
-    const session = db.createSession(user.id);
+    const session = await db.createSession(user.id);
     return {
       success: true,
       alreadyVerified: true,
@@ -164,14 +144,9 @@ async function verify(email, code) {
     throw new Error('Doğrulama kodunun süresi dolmuş. Lütfen yeni bir kod isteyin.');
   }
 
-  // Mark as verified
-  const verifiedUser = db.verifyUser(user.id);
-
-  // Check if existing legacy boards should be assigned to this user
-  db.assignLegacyDataToUser(user.id);
-
-  // Create login session
-  const session = db.createSession(user.id);
+  const verifiedUser = await db.verifyUser(user.id);
+  await db.assignLegacyDataToUser(user.id);
+  const session = await db.createSession(user.id);
 
   return {
     success: true,
@@ -181,36 +156,30 @@ async function verify(email, code) {
   };
 }
 
-/**
- * Resend verification code
- */
 async function resendCode(email) {
   if (!email) throw new Error('E-posta adresi gereklidir.');
   const cleanEmail = email.toLowerCase().trim();
-  const user = db.getUserByEmail(cleanEmail);
+  const user = await db.getUserByEmail(cleanEmail);
 
   if (!user) throw new Error('Kullanıcı bulunamadı.');
   if (user.is_verified) throw new Error('Bu hesap zaten doğrulanmış.');
 
   const code = generateVerificationCode();
   const expiresAt = Date.now() + 15 * 60 * 1000;
-  db.updateVerificationCode(user.id, code, expiresAt);
+  await db.updateVerificationCode(user.id, code, expiresAt);
 
   await mailer.sendVerificationEmail(cleanEmail, code);
 
   return { success: true, message: 'Yeni doğrulama kodu e-postanıza gönderildi.' };
 }
 
-/**
- * Login user
- */
 async function login(email, password) {
   if (!email || !password) {
     throw new Error('E-posta ve şifre zorunludur.');
   }
 
   const cleanEmail = email.toLowerCase().trim();
-  const user = db.getUserByEmail(cleanEmail);
+  const user = await db.getUserByEmail(cleanEmail);
 
   if (!user) {
     throw new Error('E-posta veya şifre hatalı.');
@@ -228,10 +197,9 @@ async function login(email, password) {
   }
 
   if (!user.is_verified) {
-    // Send a fresh code and prompt verification
     const code = generateVerificationCode();
     const expiresAt = Date.now() + 15 * 60 * 1000;
-    db.updateVerificationCode(user.id, code, expiresAt);
+    await db.updateVerificationCode(user.id, code, expiresAt);
     await mailer.sendVerificationEmail(cleanEmail, code);
 
     const err = new Error('Lütfen önce e-posta adresinizi doğrulayın.');
@@ -240,7 +208,7 @@ async function login(email, password) {
     throw err;
   }
 
-  const session = db.createSession(user.id);
+  const session = await db.createSession(user.id);
 
   return {
     success: true,
@@ -249,30 +217,22 @@ async function login(email, password) {
   };
 }
 
-/**
- * Logout
- */
-function logout(token) {
-  if (token) db.deleteSession(token);
+async function logout(token) {
+  if (token) await db.deleteSession(token);
   return { success: true };
 }
 
-/**
- * Get current user from HTTP Request (checks Cookie: sid=... or Authorization: Bearer ...)
- */
-function getUserFromRequest(req) {
-  // 1. Check Authorization header
+async function getUserFromRequest(req) {
   const authHeader = req.headers['authorization'];
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.slice(7).trim();
-    const user = db.getSessionUser(token);
+    const user = await db.getSessionUser(token);
     if (user) return user;
   }
 
-  // 2. Check Cookie
   const cookies = parseCookies(req.headers['cookie']);
   if (cookies.sid) {
-    const user = db.getSessionUser(cookies.sid);
+    const user = await db.getSessionUser(cookies.sid);
     if (user) return user;
   }
 

@@ -17,5 +17,9 @@
     "fenerbahce"
   ],
   "author": "Alper",
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1189.0",
+    "pg": "^8.23.1"
+  }
 }

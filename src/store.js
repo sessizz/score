@@ -139,29 +139,29 @@ function generate4CharCode() {
   return code;
 }
 
-function generateUniqueBoardId() {
+async function generateUniqueBoardId() {
   for (let i = 0; i < 1000; i++) {
     const code = generate4CharCode();
-    if (!boards.has(code) && !db.getBoardFromDb(code)) {
+    if (!boards.has(code) && !(await db.getBoardFromDb(code))) {
       return code;
     }
   }
   return crypto.randomBytes(3).toString('hex').slice(0, 4);
 }
 
-function generateUniqueOperatorToken() {
+async function generateUniqueOperatorToken() {
   for (let i = 0; i < 1000; i++) {
     const code = generate4CharCode();
-    if (!db.getBoardByOperatorToken(code)) {
+    if (!(await db.getBoardByOperatorToken(code))) {
       return code;
     }
   }
   return crypto.randomBytes(3).toString('hex').slice(0, 4);
 }
 
-function createDefaultBoard(id, presetKey = 'fenerbahce', userId = null) {
+async function createDefaultBoard(id, presetKey = 'fenerbahce', userId = null) {
   const base = PRESETS[presetKey] || PRESETS.fenerbahce;
-  const opToken = generateUniqueOperatorToken();
+  const opToken = await generateUniqueOperatorToken();
   return {
     id,
     userId,
@@ -172,22 +172,20 @@ function createDefaultBoard(id, presetKey = 'fenerbahce', userId = null) {
   };
 }
 
-// Load boards from SQLite & handle migration from boards.json
-function initStore() {
+// Load boards from Postgres & handle optional legacy boards.json migration
+async function initStore() {
   try {
-    const dbBoards = db.getAllBoardsFromDb();
+    const dbBoards = await db.getAllBoardsFromDb();
     if (dbBoards && dbBoards.length > 0) {
       for (const b of dbBoards) {
         if (!b.operatorToken) {
-          b.operatorToken = generateUniqueOperatorToken();
-          db.saveBoardToDb(b);
+          b.operatorToken = await generateUniqueOperatorToken();
+          await db.saveBoardToDb(b);
         }
         boards.set(b.id, b);
         undoStacks.set(b.id, []);
       }
     } else {
-      // Check legacy boards.json
-      let migrated = false;
       if (fs.existsSync(LEGACY_FILE)) {
         try {
           const raw = fs.readFileSync(LEGACY_FILE, 'utf8');
@@ -196,32 +194,28 @@ function initStore() {
             if (!board.operatorToken) {
               board.operatorToken = crypto.randomBytes(12).toString('hex');
             }
-            delete board.adminPin; // Remove PIN completely
-            db.saveBoardToDb(board);
+            delete board.adminPin;
+            await db.saveBoardToDb(board);
             boards.set(id, board);
             undoStacks.set(id, []);
-            migrated = true;
           }
         } catch (e) {
           console.error('Error reading legacy boards.json:', e);
         }
       }
 
-      // Ensure default / fenerbahce board exists
       if (!boards.has('fenerbahce')) {
-        const fbBoard = createDefaultBoard('fenerbahce', 'fenerbahce', null);
-        db.saveBoardToDb(fbBoard);
+        const fbBoard = await createDefaultBoard('fenerbahce', 'fenerbahce', null);
+        await db.saveBoardToDb(fbBoard);
         boards.set('fenerbahce', fbBoard);
         undoStacks.set('fenerbahce', []);
       }
     }
   } catch (err) {
     console.error('Error initializing boards store:', err);
+    throw err;
   }
 }
-
-// Run init
-initStore();
 
 function pushUndo(boardId) {
   const board = boards.get(boardId);
@@ -236,7 +230,7 @@ function pushUndo(boardId) {
   }
 }
 
-function getBoard(boardId) {
+async function getBoard(boardId) {
   if (!boardId) return null;
   if (boards.has(boardId)) {
     const board = boards.get(boardId);
@@ -250,7 +244,7 @@ function getBoard(boardId) {
       return b;
     }
   }
-  const fromDb = db.getBoardFromDb(clean) || db.getBoardByOperatorToken(clean);
+  const fromDb = (await db.getBoardFromDb(clean)) || (await db.getBoardByOperatorToken(clean));
   if (fromDb) {
     boards.set(fromDb.id, fromDb);
     undoStacks.set(fromDb.id, []);
@@ -260,7 +254,7 @@ function getBoard(boardId) {
   return null;
 }
 
-function getBoardByOperatorToken(token) {
+async function getBoardByOperatorToken(token) {
   if (!token) return null;
   const clean = String(token).trim().toLowerCase();
   for (const b of boards.values()) {
@@ -269,7 +263,7 @@ function getBoardByOperatorToken(token) {
       return b;
     }
   }
-  const fromDb = db.getBoardByOperatorToken(token) || db.getBoardFromDb(token);
+  const fromDb = (await db.getBoardByOperatorToken(token)) || (await db.getBoardFromDb(token));
   if (fromDb) {
     boards.set(fromDb.id, fromDb);
     undoStacks.set(fromDb.id, []);
@@ -279,32 +273,31 @@ function getBoardByOperatorToken(token) {
   return null;
 }
 
-function saveBoard(board) {
+async function saveBoard(board) {
   board.updatedAt = Date.now();
   boards.set(board.id, board);
-  db.saveBoardToDb(board);
+  await db.saveBoardToDb(board);
 }
 
-function createBoard(userId, options = {}) {
-  // Always assign a fresh, unique 4-character code so repeated match titles never overwrite
+async function createBoard(userId, options = {}) {
   const id = (options.id && options.id.length === 4 && /^[a-z0-9]{4}$/.test(options.id) && !boards.has(options.id))
     ? options.id
-    : generateUniqueBoardId();
+    : await generateUniqueBoardId();
   const presetKey = options.preset || 'fenerbahce';
-  const newBoard = createDefaultBoard(id, presetKey, userId);
+  const newBoard = await createDefaultBoard(id, presetKey, userId);
 
   if (options.title) newBoard.title = options.title;
   if (options.subtitle) newBoard.subtitle = options.subtitle;
   if (options.teamA) newBoard.teamA = { ...newBoard.teamA, ...options.teamA };
   if (options.teamB) newBoard.teamB = { ...newBoard.teamB, ...options.teamB };
 
-  saveBoard(newBoard);
+  await saveBoard(newBoard);
   undoStacks.set(id, []);
   return newBoard;
 }
 
-function deleteBoard(boardId, userId) {
-  const board = getBoard(boardId);
+async function deleteBoard(boardId, userId) {
+  const board = await getBoard(boardId);
   if (!board) return false;
   if (board.userId && board.userId !== userId) {
     throw new Error('Bu skorboardu silme yetkiniz yok.');
@@ -312,11 +305,10 @@ function deleteBoard(boardId, userId) {
 
   boards.delete(boardId);
   undoStacks.delete(boardId);
-  db.deleteBoardFromDb(boardId, userId);
+  await db.deleteBoardFromDb(boardId, userId);
   return true;
 }
 
-// Drop a deleted user's boards from the in-memory cache (DB rows are removed separately)
 function forgetUserBoards(userId) {
   for (const [id, b] of boards.entries()) {
     if (b.userId === userId) {
@@ -326,7 +318,6 @@ function forgetUserBoards(userId) {
   }
 }
 
-// Keep cached boards' owner in line after an admin transfer, otherwise the next save would restore the old owner
 function setBoardsOwner(boardIds, userId) {
   for (const id of boardIds) {
     const b = boards.get(id);
@@ -341,8 +332,7 @@ function normalizeCode(raw) {
   return String(raw || '').trim().toLowerCase();
 }
 
-// Checks whether `raw` can be used as the code of board `boardId`.
-function checkBoardCode(boardId, raw) {
+async function checkBoardCode(boardId, raw) {
   const code = normalizeCode(raw);
   if (!code) return { available: false, code, error: 'Kod boş olamaz.' };
   if (!CUSTOM_CODE_RE.test(code)) {
@@ -355,25 +345,25 @@ function checkBoardCode(boardId, raw) {
       return { available: false, code, error: 'Bu kod başka bir skorboard tarafından kullanılıyor.' };
     }
   }
-  if (db.findBoardUsingCode(code, boardId)) {
+  if (await db.findBoardUsingCode(code, boardId)) {
     return { available: false, code, error: 'Bu kod başka bir skorboard tarafından kullanılıyor.' };
   }
   return { available: true, code };
 }
 
-function renameBoard(boardId, rawCode, userId) {
-  const board = getBoard(boardId);
+async function renameBoard(boardId, rawCode, userId) {
+  const board = await getBoard(boardId);
   if (!board) throw new Error('Skorboard bulunamadı.');
   if (!board.userId || board.userId !== userId) {
     throw new Error('Bu skorboardun kodunu değiştirme yetkiniz yok.');
   }
-  const check = checkBoardCode(board.id, rawCode);
+  const check = await checkBoardCode(board.id, rawCode);
   if (!check.available) throw new Error(check.error);
   const oldId = board.id;
   if (check.unchanged) return board;
 
   const newId = check.code;
-  if (!db.renameBoardInDb(oldId, newId, userId)) throw new Error('Skorboard güncellenemedi.');
+  if (!(await db.renameBoardInDb(oldId, newId, userId))) throw new Error('Skorboard güncellenemedi.');
 
   boards.delete(oldId);
   board.id = newId;
@@ -382,7 +372,6 @@ function renameBoard(boardId, rawCode, userId) {
     undoStacks.set(newId, undoStacks.get(oldId));
     undoStacks.delete(oldId);
   }
-  // Move connected stream clients to the new code and tell them (they reconnect to the new link)
   const clients = sseClients.get(oldId);
   sseClients.delete(oldId);
   if (clients && clients.size) {
@@ -392,9 +381,9 @@ function renameBoard(boardId, rawCode, userId) {
   return board;
 }
 
-function getAllBoardsSummary(userId = null) {
+async function getAllBoardsSummary(userId = null) {
   if (userId) {
-    const list = db.getBoardsByUser(userId);
+    const list = await db.getBoardsByUser(userId);
     return list.map(item => {
       const live = boards.get(item.id);
       if (live) {
@@ -467,7 +456,6 @@ const HISTORY_SHOW_MS = 5000;
 const RESULT_SHOW_MS = 10000;
 const POINT_ACTIONS = ['point_a', 'point_b', 'sub_point_a', 'sub_point_b', 'set_points'];
 
-// Sayı geçmişi: mevcut setin log'unu takım puanlarıyla eşitler (fazlayı sondan siler, eksiği sona ekler)
 function reconcilePointLog(board) {
   if (!Array.isArray(board.pointLog)) board.pointLog = [];
   const log = board.pointLog;
@@ -511,17 +499,10 @@ const OPERATOR_ALLOWED_ACTIONS = [
   'undo'
 ];
 
-/**
- * Execute an action on a board.
- * authContext can be:
- * - { isOwner: true } -> full permissions
- * - { isOperator: true } -> only operator allowed actions
- */
-function executeAction(boardId, action, payload = {}, authContext = { isOwner: true }) {
-  const board = getBoard(boardId);
+async function executeAction(boardId, action, payload = {}, authContext = { isOwner: true }) {
+  const board = await getBoard(boardId);
   if (!board) return { success: false, error: 'Skorboard bulunamadı.' };
 
-  // Operator permission check
   if (authContext && authContext.isOperator && !authContext.isOwner) {
     if (!OPERATOR_ALLOWED_ACTIONS.includes(action)) {
       return { success: false, error: 'Bu işlem için yönetici yetkisi gereklidir.' };
@@ -529,10 +510,8 @@ function executeAction(boardId, action, payload = {}, authContext = { isOwner: t
   }
 
   if (!Array.isArray(board.pointLog)) board.pointLog = [];
-  // Eski (log'suz) süren set için skor değişmeden önce log'u mevcut skora hizala
   if (POINT_ACTIONS.includes(action)) reconcilePointLog(board);
 
-  // Save to undo stack
   if (!NO_UNDO_ACTIONS.includes(action)) {
     pushUndo(boardId);
   }
@@ -662,7 +641,6 @@ function executeAction(boardId, action, payload = {}, authContext = { isOwner: t
       const setsToWin = board.rules.setsToWin || Math.ceil(board.rules.maxSets / 2);
       if (board.teamA.setsWon >= setsToWin || board.teamB.setsWon >= setsToWin) {
         board.status = 'finished';
-        // Maç bitti: sayacı durdur (süre son değerde kalır)
         const clock = ensureSetClock(board);
         if (clock.running) {
           clock.elapsedMs = getClockElapsed(clock);
@@ -752,7 +730,6 @@ function executeAction(boardId, action, payload = {}, authContext = { isOwner: t
         previousState.setClock = board.setClock;
         previousState.historyUntil = board.historyUntil;
         previousState.resultUntil = board.resultUntil;
-        // Maç bitişiyle durmuş sayaç, bitiş geri alınınca kaldığı yerden devam eder
         const clock = previousState.setClock;
         if (board.status === 'finished' && previousState.status !== 'finished' && clock && clock.pausedByMatchEnd) {
           delete clock.pausedByMatchEnd;
@@ -774,8 +751,9 @@ function executeAction(boardId, action, payload = {}, authContext = { isOwner: t
   if (POINT_ACTIONS.includes(action)) reconcilePointLog(boards.get(boardId));
 
   if (modified) {
-    saveBoard(boards.get(boardId));
+    // Broadcast immediately for zero-latency OBS updates, then persist to Postgres
     broadcastBoard(boardId);
+    await saveBoard(boards.get(boardId));
   }
 
   return { success: true, board: boards.get(boardId) };
@@ -816,14 +794,19 @@ function startTimeout(board, team, durationSeconds = 30) {
   };
   board.status = 'timeout';
 
-  setTimeout(() => {
+  const timer = setTimeout(async () => {
     const current = boards.get(board.id);
     if (current && current.timeoutState && current.timeoutState.active && current.timeoutState.endsAt <= Date.now()) {
       clearTimeoutState(current);
-      saveBoard(current);
       broadcastBoard(board.id);
+      try {
+        await saveBoard(current);
+      } catch (err) {
+        console.error('Mola bitişi kaydedilirken hata:', err);
+      }
     }
   }, (durationSeconds + 1) * 1000);
+  if (timer.unref) timer.unref();
 }
 
 function clearTimeoutState(board) {
@@ -853,28 +836,28 @@ function serializeBoard(board) {
   };
 }
 
-function addSseClient(boardId, res) {
+async function addSseClient(boardId, res) {
   if (!sseClients.has(boardId)) {
     sseClients.set(boardId, new Set());
   }
   const clientSet = sseClients.get(boardId);
   clientSet.add(res);
 
-  const currentBoard = getBoard(boardId);
-  if (currentBoard) {
-    res.write(`event: state\ndata: ${JSON.stringify(serializeBoard(currentBoard))}\n\n`);
-  }
-
   res.on('close', () => {
     clientSet.delete(res);
   });
+
+  const currentBoard = await getBoard(boardId);
+  if (currentBoard && !res.writableEnded) {
+    res.write(`event: state\ndata: ${JSON.stringify(serializeBoard(currentBoard))}\n\n`);
+  }
 }
 
 function broadcastBoard(boardId) {
   const clientSet = sseClients.get(boardId);
   if (!clientSet || clientSet.size === 0) return;
 
-  const currentBoard = getBoard(boardId);
+  const currentBoard = boards.get(boardId);
   if (!currentBoard) return;
 
   const data = `event: state\ndata: ${JSON.stringify(serializeBoard(currentBoard))}\n\n`;
@@ -885,6 +868,16 @@ function broadcastBoard(boardId) {
       clientSet.delete(client);
     }
   }
+}
+
+function closeAllSseClients() {
+  for (const clientSet of sseClients.values()) {
+    for (const client of clientSet) {
+      try { client.end(); } catch (e) {}
+    }
+    clientSet.clear();
+  }
+  sseClients.clear();
 }
 
 // Heartbeat every 15s to keep SSE connection alive and sync server clock
@@ -905,6 +898,7 @@ if (pingTimer.unref) pingTimer.unref();
 
 module.exports = {
   PRESETS,
+  initStore,
   getBoard,
   getBoardByOperatorToken,
   saveBoard,
@@ -918,6 +912,7 @@ module.exports = {
   executeAction,
   addSseClient,
   broadcastBoard,
+  closeAllSseClients,
   checkSetStatus,
   OPERATOR_ALLOWED_ACTIONS,
   serializeBoard

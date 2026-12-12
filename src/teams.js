@@ -1,18 +1,7 @@
-const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const db = require('./db');
-
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
-const LOGOS_DIR = path.join(DATA_DIR, 'logos');
-
-// Ensure directories exist
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-if (!fs.existsSync(LOGOS_DIR)) {
-  fs.mkdirSync(LOGOS_DIR, { recursive: true });
-}
+const storage = require('./storage');
 
 const DEFAULT_TEAMS = [
   {
@@ -54,12 +43,12 @@ const DEFAULT_TEAMS = [
 ];
 
 // Initialize default teams in DB only if the table is completely empty
-function initTeamsInDb() {
+async function initTeams() {
   try {
-    const countRow = db.db.prepare("SELECT COUNT(*) as cnt FROM logos").get();
-    if (countRow && countRow.cnt === 0) {
+    const cnt = await db.getLogoCount();
+    if (cnt === 0) {
       for (const item of DEFAULT_TEAMS) {
-        db.saveTeamToDb({
+        await db.saveTeamToDb({
           id: item.id,
           userId: null,
           name: item.name,
@@ -73,17 +62,16 @@ function initTeamsInDb() {
         });
       }
     }
-  } catch (e) {}
+  } catch (e) {
+    console.error('Varsayılan takımlar yüklenirken hata:', e);
+  }
 }
 
-// Run init
-initTeamsInDb();
-
-function getAllTeams(userId = null) {
+async function getAllTeams(userId = null) {
   return db.getTeamsForUser(userId);
 }
 
-function getTeam(id) {
+async function getTeam(id) {
   return db.getTeamById(id);
 }
 
@@ -95,6 +83,15 @@ const MIME_EXT_MAP = {
   'image/webp': 'webp',
   'image/x-icon': 'ico',
   'image/vnd.microsoft.icon': 'ico'
+};
+
+const EXT_MIME_MAP = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  svg: 'image/svg+xml',
+  webp: 'image/webp',
+  ico: 'image/x-icon'
 };
 
 function parseDataUri(dataUri) {
@@ -124,7 +121,7 @@ function parseDataUri(dataUri) {
   return null;
 }
 
-function saveTeam({
+async function saveTeam({
   name,
   shortName,
   logo = '',
@@ -148,7 +145,6 @@ function saveTeam({
   let finalLogoUrl = logo || '';
   let filename = null;
 
-  // If a file was uploaded as base64
   if (data) {
     const parsed = parseDataUri(data);
     if (!parsed || !parsed.buffer || parsed.buffer.length === 0) {
@@ -168,14 +164,13 @@ function saveTeam({
 
     const fileId = 'team_' + crypto.randomBytes(8).toString('hex');
     filename = `${fileId}.${ext}`;
-    const filePath = path.join(LOGOS_DIR, filename);
-    fs.writeFileSync(filePath, parsed.buffer);
+    await storage.uploadLogo(filename, parsed.buffer, EXT_MIME_MAP[ext] || parsed.mime);
     finalLogoUrl = `/uploads/logos/${filename}`;
   }
 
   const id = 'team_' + crypto.randomBytes(8).toString('hex');
 
-  db.saveTeamToDb({
+  await db.saveTeamToDb({
     id,
     userId,
     name: cleanName,
@@ -191,7 +186,7 @@ function saveTeam({
   return db.getTeamById(id);
 }
 
-function updateTeam(id, {
+async function updateTeam(id, {
   name,
   shortName,
   logo,
@@ -201,7 +196,7 @@ function updateTeam(id, {
   data,
   originalName
 }, userId = null) {
-  const existing = db.getTeamById(id);
+  const existing = await db.getTeamById(id);
   if (!existing) {
     throw new Error('Takım bulunamadı.');
   }
@@ -209,7 +204,6 @@ function updateTeam(id, {
   let finalLogoUrl = logo !== undefined ? logo : existing.logo;
   let filename = existing.filename;
 
-  // New file upload
   if (data) {
     const parsed = parseDataUri(data);
     if (!parsed || !parsed.buffer || parsed.buffer.length === 0) {
@@ -227,26 +221,17 @@ function updateTeam(id, {
       }
     }
 
-    // Delete previous file if user uploaded one
     if (existing.filename) {
-      const oldPath = path.join(LOGOS_DIR, existing.filename);
-      if (fs.existsSync(oldPath)) {
-        try { fs.unlinkSync(oldPath); } catch (e) {}
-      }
+      await storage.deleteLogo(existing.filename);
     }
 
     filename = `${id}_${Date.now()}.${ext}`;
-    const filePath = path.join(LOGOS_DIR, filename);
-    fs.writeFileSync(filePath, parsed.buffer);
+    await storage.uploadLogo(filename, parsed.buffer, EXT_MIME_MAP[ext] || parsed.mime);
     finalLogoUrl = `/uploads/logos/${filename}`;
   } else if (logo === '') {
-    // Explicitly removed logo
     finalLogoUrl = '';
     if (existing.filename) {
-      const oldPath = path.join(LOGOS_DIR, existing.filename);
-      if (fs.existsSync(oldPath)) {
-        try { fs.unlinkSync(oldPath); } catch (e) {}
-      }
+      await storage.deleteLogo(existing.filename);
       filename = null;
     }
   }
@@ -257,7 +242,7 @@ function updateTeam(id, {
     cleanShort = cleanName.replace(/[^a-zA-Z0-9çÇğĞıİöÖşŞüÜ]/g, '').slice(0, 3).toUpperCase();
   }
 
-  db.updateTeamInDb(id, userId, {
+  await db.updateTeamInDb(id, userId, {
     name: cleanName,
     shortName: cleanShort,
     logo: finalLogoUrl,
@@ -270,26 +255,22 @@ function updateTeam(id, {
   return db.getTeamById(id);
 }
 
-function deleteTeam(id, userId = null) {
-  const existing = db.getTeamById(id);
+async function deleteTeam(id, userId = null) {
+  const existing = await db.getTeamById(id);
   if (!existing) return false;
 
-  // If there's an uploaded file on disk, delete it
   if (existing.filename) {
-    const filePath = path.join(LOGOS_DIR, existing.filename);
-    if (fs.existsSync(filePath)) {
-      try { fs.unlinkSync(filePath); } catch (e) {}
-    }
+    await storage.deleteLogo(existing.filename);
   }
 
-  // System logos/teams CAN BE DELETED now!
-  db.deleteTeamFromDb(id, userId);
+  await db.deleteTeamFromDb(id, userId);
   return true;
 }
 
 module.exports = {
-  LOGOS_DIR,
+  LOGOS_DIR: storage.LOCAL_LOGOS_DIR,
   DEFAULT_TEAMS,
+  initTeams,
   getAllTeams,
   getTeam,
   saveTeam,

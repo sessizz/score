@@ -1,313 +1,374 @@
-const { DatabaseSync } = require('node:sqlite');
-const fs = require('fs');
-const path = require('path');
+const { Pool, Client, types } = require('pg');
 const crypto = require('crypto');
 
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
-const DB_PATH = path.join(DATA_DIR, 'scoreboard.db');
+// Return BIGINT (OID 20) as JS Number so timestamps & COUNT(*) behave like SQLite integers
+types.setTypeParser(20, (val) => (val === null ? null : Number(val)));
 
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
+let pool = null;
 
-const db = new DatabaseSync(DB_PATH);
-
-// Enable WAL mode for high performance concurrent reads and writes
-try {
-  db.exec('PRAGMA journal_mode = WAL;');
-  db.exec('PRAGMA foreign_keys = ON;');
-} catch (e) {
-  // Ignore if pragma fails
-}
-
-// Initialize tables
-db.exec(`
-  CREATE TABLE IF NOT EXISTS users (
-    id TEXT PRIMARY KEY,
-    email TEXT UNIQUE NOT NULL COLLATE NOCASE,
-    password_hash TEXT NOT NULL,
-    salt TEXT NOT NULL,
-    is_verified INTEGER DEFAULT 0,
-    verification_code TEXT,
-    verification_expires_at INTEGER,
-    reset_token TEXT,
-    reset_expires_at INTEGER,
-    created_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS sessions (
-    token TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL,
-    expires_at INTEGER NOT NULL,
-    created_at INTEGER NOT NULL,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-  );
-
-  CREATE TABLE IF NOT EXISTS boards (
-    id TEXT PRIMARY KEY,
-    user_id TEXT,
-    name TEXT NOT NULL,
-    operator_token TEXT NOT NULL,
-    state_json TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_boards_user ON boards(user_id);
-  CREATE INDEX IF NOT EXISTS idx_boards_operator ON boards(operator_token);
-
-  CREATE TABLE IF NOT EXISTS logos (
-    id TEXT PRIMARY KEY,
-    user_id TEXT,
-    name TEXT NOT NULL,
-    url TEXT NOT NULL,
-    filename TEXT,
-    is_default INTEGER DEFAULT 0,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_logos_user ON logos(user_id);
-`);
-
-// Migration: Add team fields to logos table if they don't exist
-try { db.exec("ALTER TABLE logos ADD COLUMN short_name TEXT;"); } catch (e) {}
-try { db.exec("ALTER TABLE logos ADD COLUMN color TEXT;"); } catch (e) {}
-try { db.exec("ALTER TABLE logos ADD COLUMN color2 TEXT;"); } catch (e) {}
-try { db.exec("ALTER TABLE logos ADD COLUMN text_color TEXT;"); } catch (e) {}
-try { db.exec("ALTER TABLE users ADD COLUMN is_disabled INTEGER DEFAULT 0;"); } catch (e) {}
-try { db.exec("ALTER TABLE sessions ADD COLUMN impersonator_id TEXT;"); } catch (e) {}
-
-// Ensure all existing boards have an operator_token
-try {
-  const missingTokens = db.prepare("SELECT id FROM boards WHERE operator_token IS NULL OR operator_token = ''").all();
-  for (const row of missingTokens) {
-    const code = crypto.randomBytes(3).toString('hex').slice(0, 4);
-    db.prepare('UPDATE boards SET operator_token = ? WHERE id = ?').run(code, row.id);
+function getPool() {
+  if (pool) return pool;
+  const connectionString = process.env.DATABASE_URL;
+  if (!connectionString) {
+    throw new Error('DATABASE_URL ortam değişkeni tanımlı değil.');
   }
-} catch (e) {}
+  pool = new Pool({
+    connectionString,
+    max: 10,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000
+  });
+  pool.on('error', (err) => {
+    console.error('PostgreSQL pool hatası:', err);
+  });
+  return pool;
+}
+
+async function query(text, params = []) {
+  return getPool().query(text, params);
+}
+
+/**
+ * Initialize schema using direct connection (DATABASE_URL_UNPOOLED) when available,
+ * falling back to DATABASE_URL.
+ */
+async function initDb() {
+  const migrationUrl = process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL;
+  if (!migrationUrl) {
+    throw new Error('DATABASE_URL ortam değişkeni tanımlı değil.');
+  }
+
+  const client = new Client({
+    connectionString: migrationUrl,
+    connectionTimeoutMillis: 15000
+  });
+  await client.connect();
+
+  try {
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        is_verified INTEGER NOT NULL DEFAULT 0,
+        is_disabled INTEGER NOT NULL DEFAULT 0,
+        verification_code TEXT,
+        verification_expires_at BIGINT,
+        reset_token TEXT,
+        reset_expires_at BIGINT,
+        created_at BIGINT NOT NULL
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email));
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        token TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at BIGINT NOT NULL,
+        created_at BIGINT NOT NULL,
+        impersonator_id TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+      CREATE TABLE IF NOT EXISTS boards (
+        id TEXT PRIMARY KEY,
+        user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        operator_token TEXT NOT NULL,
+        state_json TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_boards_user ON boards(user_id);
+      CREATE INDEX IF NOT EXISTS idx_boards_operator ON boards(operator_token);
+
+      CREATE TABLE IF NOT EXISTS logos (
+        id TEXT PRIMARY KEY,
+        user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        short_name TEXT,
+        url TEXT NOT NULL,
+        color TEXT,
+        color2 TEXT,
+        text_color TEXT,
+        filename TEXT,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_logos_user ON logos(user_id);
+    `);
+
+    // Ensure any legacy boards without operator_token get one
+    const missing = await client.query(
+      "SELECT id FROM boards WHERE operator_token IS NULL OR operator_token = ''"
+    );
+    for (const row of missing.rows) {
+      const code = crypto.randomBytes(3).toString('hex').slice(0, 4);
+      await client.query('UPDATE boards SET operator_token = $1 WHERE id = $2', [code, row.id]);
+    }
+  } finally {
+    await client.end();
+  }
+
+  // Warm up app pool
+  await getPool().query('SELECT 1');
+}
+
+async function pingDb() {
+  await query('SELECT 1');
+  return true;
+}
+
+async function closeDb() {
+  if (pool) {
+    const p = pool;
+    pool = null;
+    await p.end();
+  }
+}
 
 // --- Users DB Functions ---
-function createUser({ id, email, passwordHash, salt, verificationCode, verificationExpiresAt }) {
-  const stmt = db.prepare(`
-    INSERT INTO users (id, email, password_hash, salt, is_verified, verification_code, verification_expires_at, created_at)
-    VALUES (?, ?, ?, ?, 0, ?, ?, ?)
-  `);
-  stmt.run(id, email.toLowerCase().trim(), passwordHash, salt, verificationCode, verificationExpiresAt, Date.now());
+async function createUser({ id, email, passwordHash, salt, verificationCode, verificationExpiresAt }) {
+  await query(
+    `INSERT INTO users (id, email, password_hash, salt, is_verified, verification_code, verification_expires_at, created_at)
+     VALUES ($1, $2, $3, $4, 0, $5, $6, $7)`,
+    [id, email.toLowerCase().trim(), passwordHash, salt, verificationCode, verificationExpiresAt, Date.now()]
+  );
   return getUserById(id);
 }
 
-function getUserById(id) {
-  const stmt = db.prepare('SELECT * FROM users WHERE id = ?');
-  return stmt.get(id) || null;
+async function getUserById(id) {
+  const res = await query('SELECT * FROM users WHERE id = $1', [id]);
+  return res.rows[0] || null;
 }
 
-function getUserByEmail(email) {
-  const stmt = db.prepare('SELECT * FROM users WHERE email = ? COLLATE NOCASE');
-  return stmt.get(email.toLowerCase().trim()) || null;
+async function getUserByEmail(email) {
+  const res = await query('SELECT * FROM users WHERE LOWER(email) = LOWER($1)', [email.toLowerCase().trim()]);
+  return res.rows[0] || null;
 }
 
-function getUserCount() {
-  const stmt = db.prepare('SELECT COUNT(*) as count FROM users');
-  const res = stmt.get();
-  return res ? res.count : 0;
+async function getUserCount() {
+  const res = await query('SELECT COUNT(*) AS count FROM users');
+  return res.rows[0] ? res.rows[0].count : 0;
 }
 
-function verifyUser(id) {
-  const stmt = db.prepare(`
-    UPDATE users
-    SET is_verified = 1, verification_code = NULL, verification_expires_at = NULL
-    WHERE id = ?
-  `);
-  stmt.run(id);
+async function verifyUser(id) {
+  await query(
+    `UPDATE users
+     SET is_verified = 1, verification_code = NULL, verification_expires_at = NULL
+     WHERE id = $1`,
+    [id]
+  );
   return getUserById(id);
 }
 
-function updateVerificationCode(id, code, expiresAt) {
-  const stmt = db.prepare(`
-    UPDATE users
-    SET verification_code = ?, verification_expires_at = ?
-    WHERE id = ?
-  `);
-  stmt.run(code, expiresAt, id);
+async function updateVerificationCode(id, code, expiresAt) {
+  await query(
+    `UPDATE users
+     SET verification_code = $1, verification_expires_at = $2
+     WHERE id = $3`,
+    [code, expiresAt, id]
+  );
 }
 
 // --- Sessions DB Functions ---
-// impersonatorId: set when an admin opens this session on behalf of the user
-function createSession(userId, daysValid = 30, impersonatorId = null) {
+async function createSession(userId, daysValid = 30, impersonatorId = null) {
   const token = crypto.randomBytes(32).toString('hex');
-  const expiresAt = Date.now() + (daysValid * 24 * 60 * 60 * 1000);
-  const stmt = db.prepare(`
-    INSERT INTO sessions (token, user_id, expires_at, created_at, impersonator_id)
-    VALUES (?, ?, ?, ?, ?)
-  `);
-  stmt.run(token, userId, expiresAt, Date.now(), impersonatorId);
+  const now = Date.now();
+  const expiresAt = now + Math.round(daysValid * 24 * 60 * 60 * 1000);
+  await query(
+    `INSERT INTO sessions (token, user_id, expires_at, created_at, impersonator_id)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [token, userId, expiresAt, now, impersonatorId]
+  );
   return { token, expiresAt };
 }
 
-function getSessionUser(token) {
+async function getSessionUser(token) {
   if (!token) return null;
-  const stmt = db.prepare(`
-    SELECT u.id, u.email, u.is_verified, u.created_at, s.impersonator_id,
+  const res = await query(
+    `SELECT u.id, u.email, u.is_verified, u.created_at, s.impersonator_id,
       (SELECT a.email FROM users a WHERE a.id = s.impersonator_id) AS impersonator_email
-    FROM sessions s
-    JOIN users u ON s.user_id = u.id
-    WHERE s.token = ? AND s.expires_at > ? AND COALESCE(u.is_disabled, 0) = 0
-  `);
-  return stmt.get(token, Date.now()) || null;
+     FROM sessions s
+     JOIN users u ON s.user_id = u.id
+     WHERE s.token = $1 AND s.expires_at > $2 AND COALESCE(u.is_disabled, 0) = 0`,
+    [token, Date.now()]
+  );
+  return res.rows[0] || null;
 }
 
-function deleteSession(token) {
-  const stmt = db.prepare('DELETE FROM sessions WHERE token = ?');
-  stmt.run(token);
+async function deleteSession(token) {
+  await query('DELETE FROM sessions WHERE token = $1', [token]);
 }
 
-function cleanExpiredSessions() {
-  const stmt = db.prepare('DELETE FROM sessions WHERE expires_at <= ?');
-  stmt.run(Date.now());
+async function cleanExpiredSessions() {
+  await query('DELETE FROM sessions WHERE expires_at <= $1', [Date.now()]);
 }
 
 // --- Admin: User Management ---
-function listUsersWithStats() {
+async function listUsersWithStats() {
   const now = Date.now();
-  return db.prepare(`
-    SELECT u.id, u.email, u.is_verified, COALESCE(u.is_disabled, 0) AS is_disabled, u.created_at,
+  const res = await query(
+    `SELECT u.id, u.email, u.is_verified, COALESCE(u.is_disabled, 0) AS is_disabled, u.created_at,
       (SELECT COUNT(*) FROM boards b WHERE b.user_id = u.id) AS board_count,
       (SELECT COUNT(*) FROM logos l WHERE l.user_id = u.id AND l.is_default = 0) AS team_count,
-      (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at > ? AND s.impersonator_id IS NULL) AS session_count,
+      (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at > $1 AND s.impersonator_id IS NULL) AS session_count,
       (SELECT MAX(s.created_at) FROM sessions s WHERE s.user_id = u.id AND s.impersonator_id IS NULL) AS last_login_at
-    FROM users u
-    ORDER BY u.created_at DESC
-  `).all(now);
+     FROM users u
+     ORDER BY u.created_at DESC`,
+    [now]
+  );
+  return res.rows;
 }
 
-function setUserVerified(id, verified) {
-  db.prepare(`
-    UPDATE users SET is_verified = ?, verification_code = NULL, verification_expires_at = NULL WHERE id = ?
-  `).run(verified ? 1 : 0, id);
+async function setUserVerified(id, verified) {
+  await query(
+    'UPDATE users SET is_verified = $1, verification_code = NULL, verification_expires_at = NULL WHERE id = $2',
+    [verified ? 1 : 0, id]
+  );
 }
 
-function setUserDisabled(id, disabled) {
-  db.prepare('UPDATE users SET is_disabled = ? WHERE id = ?').run(disabled ? 1 : 0, id);
-  if (disabled) deleteUserSessions(id);
+async function setUserDisabled(id, disabled) {
+  await query('UPDATE users SET is_disabled = $1 WHERE id = $2', [disabled ? 1 : 0, id]);
+  if (disabled) await deleteUserSessions(id);
 }
 
-function setUserPassword(id, passwordHash, salt) {
-  db.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE id = ?').run(passwordHash, salt, id);
+async function setUserPassword(id, passwordHash, salt) {
+  await query('UPDATE users SET password_hash = $1, salt = $2 WHERE id = $3', [passwordHash, salt, id]);
 }
 
-function deleteUserSessions(id) {
-  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+async function deleteUserSessions(id) {
+  await query('DELETE FROM sessions WHERE user_id = $1', [id]);
 }
 
-// Moves boards between owners; the JSON copy keeps userId in sync with the column
-function transferBoardsInDb(boardIds, toUserId) {
-  const select = db.prepare('SELECT state_json FROM boards WHERE id = ?');
-  const update = db.prepare('UPDATE boards SET user_id = ?, state_json = ?, updated_at = ? WHERE id = ?');
+async function transferBoardsInDb(boardIds, toUserId) {
+  const client = await getPool().connect();
   let moved = 0;
-  db.exec('BEGIN');
   try {
+    await client.query('BEGIN');
     for (const id of boardIds) {
-      const row = select.get(id);
+      const sel = await client.query('SELECT state_json FROM boards WHERE id = $1', [id]);
+      const row = sel.rows[0];
       if (!row) continue;
       let state;
       try { state = JSON.parse(row.state_json); } catch (e) { state = {}; }
       state.userId = toUserId;
-      update.run(toUserId, JSON.stringify(state), Date.now(), id);
+      await client.query(
+        'UPDATE boards SET user_id = $1, state_json = $2, updated_at = $3 WHERE id = $4',
+        [toUserId, JSON.stringify(state), Date.now(), id]
+      );
       moved++;
     }
-    db.exec('COMMIT');
+    await client.query('COMMIT');
   } catch (e) {
-    db.exec('ROLLBACK');
+    await client.query('ROLLBACK');
     throw e;
+  } finally {
+    client.release();
   }
   return moved;
 }
 
-// Removes the user with all of their sessions, boards and custom teams
-function deleteUserCascade(id) {
-  db.exec('BEGIN');
+async function deleteUserCascade(id) {
+  const client = await getPool().connect();
   try {
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
-    db.prepare('DELETE FROM boards WHERE user_id = ?').run(id);
-    db.prepare('DELETE FROM logos WHERE user_id = ? AND is_default = 0').run(id);
-    db.prepare('UPDATE logos SET user_id = NULL WHERE user_id = ?').run(id);
-    db.prepare('DELETE FROM users WHERE id = ?').run(id);
-    db.exec('COMMIT');
+    await client.query('BEGIN');
+    await client.query('DELETE FROM sessions WHERE user_id = $1', [id]);
+    await client.query('DELETE FROM boards WHERE user_id = $1', [id]);
+    await client.query('DELETE FROM logos WHERE user_id = $1 AND is_default = 0', [id]);
+    await client.query('UPDATE logos SET user_id = NULL WHERE user_id = $1', [id]);
+    await client.query('DELETE FROM users WHERE id = $1', [id]);
+    await client.query('COMMIT');
   } catch (e) {
-    db.exec('ROLLBACK');
+    await client.query('ROLLBACK');
     throw e;
+  } finally {
+    client.release();
   }
 }
 
 // --- Boards DB Functions ---
-function saveBoardToDb(board) {
-  const existing = db.prepare('SELECT id, operator_token, user_id FROM boards WHERE id = ?').get(board.id);
+async function saveBoardToDb(board) {
+  const existingRes = await query('SELECT id, operator_token, user_id FROM boards WHERE id = $1', [board.id]);
+  const existing = existingRes.rows[0];
   const now = Date.now();
+
   if (!board.operatorToken) {
-    board.operatorToken = (existing && existing.operator_token) ? existing.operator_token : crypto.randomBytes(3).toString('hex').slice(0, 4);
+    board.operatorToken = (existing && existing.operator_token)
+      ? existing.operator_token
+      : crypto.randomBytes(3).toString('hex').slice(0, 4);
   }
   const stateJson = JSON.stringify(board);
-  const name = (board.title || board.id);
+  const name = board.title || board.id;
 
   if (existing) {
-    const stmt = db.prepare(`
-      UPDATE boards
-      SET name = ?, user_id = coalesce(?, user_id), operator_token = ?, state_json = ?, updated_at = ?
-      WHERE id = ?
-    `);
-    stmt.run(name, board.userId || null, board.operatorToken, stateJson, now, board.id);
+    await query(
+      `UPDATE boards
+       SET name = $1, user_id = COALESCE($2, user_id), operator_token = $3, state_json = $4, updated_at = $5
+       WHERE id = $6`,
+      [name, board.userId || null, board.operatorToken, stateJson, now, board.id]
+    );
   } else {
     const opToken = board.operatorToken || crypto.randomBytes(3).toString('hex').slice(0, 4);
     board.operatorToken = opToken;
-    const stmt = db.prepare(`
-      INSERT INTO boards (id, user_id, name, operator_token, state_json, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    stmt.run(board.id, board.userId || null, name, opToken, JSON.stringify(board), board.createdAt || now, now);
+    await query(
+      `INSERT INTO boards (id, user_id, name, operator_token, state_json, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (id) DO UPDATE SET
+         name = EXCLUDED.name,
+         user_id = COALESCE(EXCLUDED.user_id, boards.user_id),
+         operator_token = EXCLUDED.operator_token,
+         state_json = EXCLUDED.state_json,
+         updated_at = EXCLUDED.updated_at`,
+      [board.id, board.userId || null, name, opToken, JSON.stringify(board), board.createdAt || now, now]
+    );
   }
 }
 
-function getBoardFromDb(id) {
+function hydrateBoardRow(row) {
+  if (!row) return null;
+  try {
+    const board = JSON.parse(row.state_json);
+    board.id = row.id;
+    board.userId = row.user_id;
+    board.operatorToken = row.operator_token;
+    return board;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function getBoardFromDb(id) {
   if (!id) return null;
   const clean = String(id).trim().toLowerCase();
-  const stmt = db.prepare('SELECT * FROM boards WHERE LOWER(id) = ? OR LOWER(operator_token) = ?');
-  const row = stmt.get(clean, clean);
-  if (!row) return null;
-  try {
-    const board = JSON.parse(row.state_json);
-    board.id = row.id;
-    board.userId = row.user_id;
-    board.operatorToken = row.operator_token;
-    return board;
-  } catch (e) {
-    return null;
-  }
+  const res = await query(
+    'SELECT * FROM boards WHERE LOWER(id) = $1 OR LOWER(operator_token) = $1 LIMIT 1',
+    [clean]
+  );
+  return hydrateBoardRow(res.rows[0]);
 }
 
-function getBoardByOperatorToken(token) {
+async function getBoardByOperatorToken(token) {
   if (!token) return null;
   const clean = String(token).trim().toLowerCase();
-  const stmt = db.prepare('SELECT * FROM boards WHERE LOWER(operator_token) = ? OR LOWER(id) = ?');
-  const row = stmt.get(clean, clean);
-  if (!row) return null;
-  try {
-    const board = JSON.parse(row.state_json);
-    board.id = row.id;
-    board.userId = row.user_id;
-    board.operatorToken = row.operator_token;
-    return board;
-  } catch (e) {
-    return null;
-  }
+  const res = await query(
+    'SELECT * FROM boards WHERE LOWER(operator_token) = $1 OR LOWER(id) = $1 LIMIT 1',
+    [clean]
+  );
+  return hydrateBoardRow(res.rows[0]);
 }
 
-function getBoardsByUser(userId) {
-  const stmt = db.prepare('SELECT id, user_id, name, operator_token, state_json, created_at, updated_at FROM boards WHERE user_id = ? ORDER BY created_at DESC');
-  const rows = stmt.all(userId);
-  return rows.map(r => {
+async function getBoardsByUser(userId) {
+  const res = await query(
+    'SELECT id, user_id, name, operator_token, state_json, created_at, updated_at FROM boards WHERE user_id = $1 ORDER BY created_at DESC',
+    [userId]
+  );
+  return res.rows.map((r) => {
     try {
       const parsed = JSON.parse(r.state_json);
       return {
@@ -325,164 +386,56 @@ function getBoardsByUser(userId) {
         updatedAt: r.updated_at || (parsed && parsed.updatedAt) || 0
       };
     } catch (e) {
-      return { id: r.id, name: r.name, operatorToken: r.operator_token, createdAt: r.created_at || 0, updatedAt: r.updated_at || 0 };
+      return {
+        id: r.id,
+        name: r.name,
+        operatorToken: r.operator_token,
+        createdAt: r.created_at || 0,
+        updatedAt: r.updated_at || 0
+      };
     }
   });
 }
 
-function deleteBoardFromDb(id, userId) {
-  const stmt = db.prepare('DELETE FROM boards WHERE id = ? AND user_id = ?');
-  stmt.run(id, userId);
+async function deleteBoardFromDb(id, userId) {
+  await query('DELETE FROM boards WHERE id = $1 AND user_id = $2', [id, userId]);
 }
 
-function renameBoardInDb(oldId, newId, userId) {
-  const row = db.prepare('SELECT state_json FROM boards WHERE id = ? AND user_id = ?').get(oldId, userId);
+async function renameBoardInDb(oldId, newId, userId) {
+  const sel = await query('SELECT state_json FROM boards WHERE id = $1 AND user_id = $2', [oldId, userId]);
+  const row = sel.rows[0];
   if (!row) return false;
   let state;
   try { state = JSON.parse(row.state_json); } catch (e) { state = {}; }
   state.id = newId;
-  db.prepare('UPDATE boards SET id = ?, state_json = ?, updated_at = ? WHERE id = ? AND user_id = ?')
-    .run(newId, JSON.stringify(state), Date.now(), oldId, userId);
+  await query(
+    'UPDATE boards SET id = $1, state_json = $2, updated_at = $3 WHERE id = $4 AND user_id = $5',
+    [newId, JSON.stringify(state), Date.now(), oldId, userId]
+  );
   return true;
 }
 
-// Returns the id of the board that already uses this code (as id or operator token), or null
-function findBoardUsingCode(code, excludeId = null) {
+async function findBoardUsingCode(code, excludeId = null) {
   const clean = String(code).trim().toLowerCase();
-  const row = db.prepare(
-    'SELECT id FROM boards WHERE (LOWER(id) = ? OR LOWER(operator_token) = ?) AND LOWER(id) != ?'
-  ).get(clean, clean, String(excludeId || '').toLowerCase());
-  return row ? row.id : null;
+  const res = await query(
+    'SELECT id FROM boards WHERE (LOWER(id) = $1 OR LOWER(operator_token) = $1) AND LOWER(id) != $2 LIMIT 1',
+    [clean, String(excludeId || '').toLowerCase()]
+  );
+  return res.rows[0] ? res.rows[0].id : null;
 }
 
-function getAllBoardsFromDb() {
-  const stmt = db.prepare('SELECT * FROM boards');
-  const rows = stmt.all();
-  return rows.map(r => {
-    try {
-      const b = JSON.parse(r.state_json);
-      b.id = r.id;
-      b.userId = r.user_id;
-      b.operatorToken = r.operator_token;
-      return b;
-    } catch (e) {
-      return null;
-    }
-  }).filter(Boolean);
+async function getAllBoardsFromDb() {
+  const res = await query('SELECT * FROM boards');
+  return res.rows.map(hydrateBoardRow).filter(Boolean);
 }
 
-// Assign legacy / unclaimed boards & custom logos to the first registered user
-function assignLegacyDataToUser(userId) {
-  // 1. Assign boards with user_id IS NULL to this user
-  const stmtBoards = db.prepare('UPDATE boards SET user_id = ? WHERE user_id IS NULL');
-  stmtBoards.run(userId);
-
-  // 2. Assign custom logos with user_id IS NULL and is_default = 0 to this user
-  const stmtLogos = db.prepare('UPDATE logos SET user_id = ? WHERE user_id IS NULL AND is_default = 0');
-  stmtLogos.run(userId);
+async function assignLegacyDataToUser(userId) {
+  await query('UPDATE boards SET user_id = $1 WHERE user_id IS NULL', [userId]);
+  await query('UPDATE logos SET user_id = $1 WHERE user_id IS NULL AND is_default = 0', [userId]);
 }
 
 // --- Teams & Logos DB Functions ---
-function getTeamsForUser(userId) {
-  const stmt = db.prepare(`
-    SELECT * FROM logos 
-    WHERE user_id = ? OR is_default = 1 OR user_id IS NULL
-    ORDER BY created_at DESC
-  `);
-  const rows = stmt.all(userId || '');
-  return rows.map(r => ({
-    id: r.id,
-    userId: r.user_id,
-    name: r.name,
-    shortName: r.short_name || (r.name ? r.name.replace(/[^a-zA-Z0-9çÇğĞıİöÖşŞüÜ]/g, '').slice(0, 3).toUpperCase() : ''),
-    logo: r.url || '',
-    url: r.url || '',
-    color: r.color || '#ffed00',
-    color2: r.color2 || '#002d72',
-    textColor: r.text_color || '#ffffff',
-    filename: r.filename,
-    isDefault: Boolean(r.is_default),
-    createdAt: r.created_at,
-    updatedAt: r.updated_at
-  }));
-}
-
-function getLogosForUser(userId) {
-  return getTeamsForUser(userId);
-}
-
-function saveTeamToDb({ id, userId, name, shortName, logo, color, color2, textColor, filename, isDefault = 0 }) {
-  const now = Date.now();
-  const stmt = db.prepare(`
-    INSERT INTO logos (id, user_id, name, short_name, url, color, color2, text_color, filename, is_default, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  stmt.run(
-    id,
-    userId || null,
-    name,
-    shortName || '',
-    logo || '',
-    color || '#ffed00',
-    color2 || '#002d72',
-    textColor || '#ffffff',
-    filename || null,
-    isDefault ? 1 : 0,
-    now,
-    now
-  );
-}
-
-function saveLogoToDb({ id, userId, name, url, filename, isDefault = 0, shortName, color, color2, textColor }) {
-  return saveTeamToDb({ id, userId, name, shortName, logo: url, color, color2, textColor, filename, isDefault });
-}
-
-function updateTeamInDb(id, userId, { name, shortName, logo, color, color2, textColor, filename }) {
-  const now = Date.now();
-  const existing = getTeamById(id);
-  if (!existing) return;
-
-  const newName = name !== undefined ? name : existing.name;
-  const newShort = shortName !== undefined ? shortName : existing.shortName;
-  const newLogo = logo !== undefined ? logo : existing.logo;
-  const newColor = color !== undefined ? color : existing.color;
-  const newColor2 = color2 !== undefined ? color2 : existing.color2;
-  const newTextColor = textColor !== undefined ? textColor : existing.textColor;
-  const newFilename = filename !== undefined ? filename : existing.filename;
-
-  const stmt = db.prepare(`
-    UPDATE logos
-    SET name = ?,
-        short_name = ?,
-        url = ?,
-        color = ?,
-        color2 = ?,
-        text_color = ?,
-        filename = ?,
-        updated_at = ?
-    WHERE id = ? AND (user_id = ? OR is_default = 1 OR user_id IS NULL)
-  `);
-  stmt.run(newName, newShort, newLogo, newColor, newColor2, newTextColor, newFilename, now, id, userId || '');
-}
-
-function updateLogoInDb(id, userId, { name, url, shortName, color, color2, textColor }) {
-  return updateTeamInDb(id, userId, { name, logo: url, shortName, color, color2, textColor });
-}
-
-function deleteTeamFromDb(id, userId) {
-  // Allow deleting ANY team/logo including system defaults
-  const stmt = db.prepare('DELETE FROM logos WHERE id = ? AND (user_id = ? OR is_default = 1 OR user_id IS NULL)');
-  stmt.run(id, userId || '');
-}
-
-function deleteLogoFromDb(id, userId) {
-  return deleteTeamFromDb(id, userId);
-}
-
-function getTeamById(id) {
-  const stmt = db.prepare('SELECT * FROM logos WHERE id = ?');
-  const r = stmt.get(id);
-  if (!r) return null;
+function mapLogoRow(r) {
   return {
     id: r.id,
     userId: r.user_id,
@@ -500,12 +453,133 @@ function getTeamById(id) {
   };
 }
 
-function getLogoById(id) {
+async function getLogoCount() {
+  const res = await query('SELECT COUNT(*) AS cnt FROM logos');
+  return res.rows[0] ? res.rows[0].cnt : 0;
+}
+
+async function getTeamsForUser(userId) {
+  const res = await query(
+    `SELECT * FROM logos
+     WHERE user_id = $1 OR is_default = 1 OR user_id IS NULL
+     ORDER BY created_at DESC`,
+    [userId || '']
+  );
+  return res.rows.map(mapLogoRow);
+}
+
+async function getLogosForUser(userId) {
+  return getTeamsForUser(userId);
+}
+
+async function saveTeamToDb({ id, userId, name, shortName, logo, color, color2, textColor, filename, isDefault = 0 }) {
+  const now = Date.now();
+  await query(
+    `INSERT INTO logos (id, user_id, name, short_name, url, color, color2, text_color, filename, is_default, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+    [
+      id,
+      userId || null,
+      name,
+      shortName || '',
+      logo || '',
+      color || '#ffed00',
+      color2 || '#002d72',
+      textColor || '#ffffff',
+      filename || null,
+      isDefault ? 1 : 0,
+      now,
+      now
+    ]
+  );
+}
+
+async function saveLogoToDb({ id, userId, name, url, filename, isDefault = 0, shortName, color, color2, textColor }) {
+  return saveTeamToDb({ id, userId, name, shortName, logo: url, color, color2, textColor, filename, isDefault });
+}
+
+async function updateTeamInDb(id, userId, { name, shortName, logo, color, color2, textColor, filename }) {
+  const now = Date.now();
+  const existing = await getTeamById(id);
+  if (!existing) return;
+
+  const newName = name !== undefined ? name : existing.name;
+  const newShort = shortName !== undefined ? shortName : existing.shortName;
+  const newLogo = logo !== undefined ? logo : existing.logo;
+  const newColor = color !== undefined ? color : existing.color;
+  const newColor2 = color2 !== undefined ? color2 : existing.color2;
+  const newTextColor = textColor !== undefined ? textColor : existing.textColor;
+  const newFilename = filename !== undefined ? filename : existing.filename;
+
+  await query(
+    `UPDATE logos
+     SET name = $1,
+         short_name = $2,
+         url = $3,
+         color = $4,
+         color2 = $5,
+         text_color = $6,
+         filename = $7,
+         updated_at = $8
+     WHERE id = $9 AND (user_id = $10 OR is_default = 1 OR user_id IS NULL)`,
+    [newName, newShort, newLogo, newColor, newColor2, newTextColor, newFilename, now, id, userId || '']
+  );
+}
+
+async function updateLogoInDb(id, userId, { name, url, shortName, color, color2, textColor }) {
+  return updateTeamInDb(id, userId, { name, logo: url, shortName, color, color2, textColor });
+}
+
+async function deleteTeamFromDb(id, userId) {
+  await query(
+    'DELETE FROM logos WHERE id = $1 AND (user_id = $2 OR is_default = 1 OR user_id IS NULL)',
+    [id, userId || '']
+  );
+}
+
+async function deleteLogoFromDb(id, userId) {
+  return deleteTeamFromDb(id, userId);
+}
+
+async function getTeamById(id) {
+  const res = await query('SELECT * FROM logos WHERE id = $1', [id]);
+  const r = res.rows[0];
+  return r ? mapLogoRow(r) : null;
+}
+
+async function getLogoById(id) {
   return getTeamById(id);
 }
 
+async function exportAllTablesForBackup() {
+  const [usersRes, boardsRes, logosRes] = await Promise.all([
+    query('SELECT id, email, is_verified, is_disabled, created_at FROM users ORDER BY created_at DESC'),
+    query('SELECT id, user_id, name, operator_token, state_json, created_at, updated_at FROM boards ORDER BY created_at DESC'),
+    query('SELECT * FROM logos ORDER BY created_at DESC')
+  ]);
+  return {
+    users: usersRes.rows,
+    boards: boardsRes.rows.map((r) => {
+      let state = null;
+      try { state = JSON.parse(r.state_json); } catch (e) {}
+      return {
+        id: r.id,
+        userId: r.user_id,
+        name: r.name,
+        operatorToken: r.operator_token,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        state
+      };
+    }),
+    logos: logosRes.rows.map(mapLogoRow)
+  };
+}
+
 module.exports = {
-  db,
+  initDb,
+  pingDb,
+  closeDb,
   createUser,
   getUserById,
   getUserByEmail,
@@ -532,6 +606,7 @@ module.exports = {
   findBoardUsingCode,
   getAllBoardsFromDb,
   assignLegacyDataToUser,
+  getLogoCount,
   getLogosForUser,
   saveLogoToDb,
   updateLogoInDb,
@@ -541,5 +616,6 @@ module.exports = {
   saveTeamToDb,
   updateTeamInDb,
   deleteTeamFromDb,
-  getTeamById
+  getTeamById,
+  exportAllTablesForBackup
 };

@@ -30,7 +30,6 @@ function isRateLimited(boardId) {
   return false;
 }
 
-// Drop stale rate-limit entries so the map does not grow forever
 setInterval(() => {
   const now = Date.now();
   for (const [id, s] of rateState) {
@@ -46,11 +45,9 @@ function amountOf(body) {
   return Number.isFinite(n) && n !== 0 ? Math.trunc(n) : 1;
 }
 
-// Maps "POST /api/v1/{token}/<route>" to a store action. Returns { action, payload, message } or null.
 function resolveRoute(route, body, board) {
   let m;
 
-  // home|away score increment/decrement — {"amount": n}, a negative amount on increment subtracts
   if ((m = route.match(/^(home|away)\/score\/(increment|decrement)$/))) {
     let amount = amountOf(body);
     if (m[2] === 'decrement') amount = -Math.abs(amount);
@@ -60,7 +57,6 @@ function resolveRoute(route, body, board) {
       : { action: `sub_point_${suffix}`, payload: { amount: -amount }, message: `${m[1]} score ${amount}` };
   }
 
-  // home|away timeouts — increment starts a timeout, decrement removes one from the count
   if ((m = route.match(/^(home|away)\/timeouts\/(increment|decrement)$/))) {
     const suffix = TEAM_SUFFIX[m[1]];
     if (m[2] === 'increment') {
@@ -70,7 +66,6 @@ function resolveRoute(route, body, board) {
     return { action: `sub_timeout_${suffix}`, payload: {}, message: `${m[1]} timeout removed` };
   }
 
-  // Serve: toggle or give it to a specific team
   if (route === 'serve/toggle') return { action: 'set_serve', payload: {}, message: 'serve toggled' };
   if ((m = route.match(/^(home|away)\/serve$/))) {
     return { action: 'set_serve', payload: { team: TEAM_KEYS[m[1]] }, message: `serve to ${m[1]}` };
@@ -110,10 +105,6 @@ function resolveRoute(route, body, board) {
   }
 }
 
-/**
- * Handles /api/v1/* requests. Returns true when the request was handled.
- * sendJson and parseJsonBody are passed in from server.js to share response formatting.
- */
 async function handle(req, res, pathname, method, { sendJson, parseJsonBody }) {
   const m = pathname.match(/^\/api\/v1\/([a-zA-Z0-9_-]+)(?:\/(.*?))?\/?$/);
   if (!m) return false;
@@ -121,7 +112,7 @@ async function handle(req, res, pathname, method, { sendJson, parseJsonBody }) {
   const token = m[1];
   const route = m[2] || '';
 
-  const board = store.getBoard(token) || store.getBoardByOperatorToken(token);
+  const board = (await store.getBoard(token)) || (await store.getBoardByOperatorToken(token));
   if (!board) {
     sendJson(res, 404, { message: 'Board not found' });
     return true;
@@ -153,13 +144,13 @@ async function handle(req, res, pathname, method, { sendJson, parseJsonBody }) {
     return true;
   }
 
-  const result = store.executeAction(board.id, resolved.action, resolved.payload, { isOwner: false, isOperator: true });
+  const result = await store.executeAction(board.id, resolved.action, resolved.payload, { isOwner: false, isOperator: true });
   if (!result.success) {
     sendJson(res, 400, { message: result.error || 'Action failed' });
     return true;
   }
 
-  const updated = store.getBoard(board.id);
+  const updated = await store.getBoard(board.id);
   sendJson(res, 200, { message: resolved.message, board: store.serializeBoard(updated) });
   return true;
 }

@@ -1,16 +1,23 @@
-const http = require('http');
 const fs = require('fs');
 const path = require('path');
+
+// Load local .env file if present (existing process.env vars are preserved)
+const envPath = path.join(__dirname, '..', '.env');
+if (fs.existsSync(envPath) && typeof process.loadEnvFile === 'function') {
+  try { process.loadEnvFile(envPath); } catch (e) {}
+}
+
+const http = require('http');
 const store = require('./store');
-const logos = require('./logos');
 const teams = require('./teams');
+const storage = require('./storage');
 const auth = require('./auth');
 const backup = require('./backup');
 const admin = require('./admin');
 const api = require('./api');
 const db = require('./db');
 
-const PORT = parseInt(process.env.PORT || '3000', 10);
+const PORT = parseInt(process.env.PORT || '8080', 10);
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
 const MIME_TYPES = {
@@ -89,21 +96,20 @@ function serveStaticFile(res, filePath) {
 }
 
 // Ends an admin's "sign in as user" session; returns the Set-Cookie headers that restore the admin, or null
-function endImpersonation(req) {
+async function endImpersonation(req) {
   const cookies = auth.parseCookies(req.headers['cookie']);
-  const current = cookies.sid ? db.getSessionUser(cookies.sid) : null;
+  const current = cookies.sid ? await db.getSessionUser(cookies.sid) : null;
   if (!current || !current.impersonator_id) return null;
 
-  db.deleteSession(cookies.sid);
-  const adminUser = cookies.admin_sid ? db.getSessionUser(cookies.admin_sid) : null;
+  await db.deleteSession(cookies.sid);
+  const adminUser = cookies.admin_sid ? await db.getSessionUser(cookies.admin_sid) : null;
   if (adminUser && adminUser.id === current.impersonator_id) {
     return [auth.createSessionCookie(cookies.admin_sid), auth.createClearAdminReturnCookie()];
   }
-  // Admin session is gone or does not match: sign out completely
   return [auth.createClearCookie(), auth.createClearAdminReturnCookie()];
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = reqUrl.pathname;
   const method = req.method;
@@ -126,10 +132,15 @@ const server = http.createServer(async (req, res) => {
     if (await api.handle(req, res, pathname, method, { sendJson, parseJsonBody })) return;
   }
 
-  // Health check for Coolify & Docker
+  // Health check for Cloud Run & Docker
   if (pathname === '/health' && method === 'GET') {
+    if (reqUrl.searchParams.get('db') === '1') {
+      await db.pingDb();
+    }
     return sendJson(res, 200, {
       status: 'ok',
+      db: 'neon-postgres',
+      storage: storage.isObjectStorageEnabled() ? 'neon-object-storage' : 'local',
       uptime: process.uptime(),
       timestamp: Date.now()
     });
@@ -137,7 +148,6 @@ const server = http.createServer(async (req, res) => {
 
   // --- Auth Endpoints ---
 
-  // Register
   if (pathname === '/api/auth/register' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
@@ -148,7 +158,6 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Verify email with code
   if (pathname === '/api/auth/verify' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
@@ -160,7 +169,6 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Resend verification code
   if (pathname === '/api/auth/resend-code' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
@@ -171,7 +179,6 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Login
   if (pathname === '/api/auth/login' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
@@ -188,26 +195,23 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Logout (an admin signed in as another user goes back to their own account instead)
   if (pathname === '/api/auth/logout' && method === 'POST') {
-    const restored = endImpersonation(req);
+    const restored = await endImpersonation(req);
     if (restored) return sendJson(res, 200, { success: true, returnedToAdmin: true }, { 'Set-Cookie': restored });
     const cookies = auth.parseCookies(req.headers['cookie']);
-    if (cookies.sid) auth.logout(cookies.sid);
+    if (cookies.sid) await auth.logout(cookies.sid);
     const clearCookie = auth.createClearCookie();
     return sendJson(res, 200, { success: true }, { 'Set-Cookie': clearCookie });
   }
 
-  // Return from "sign in as user" to the admin's own account
   if (pathname === '/api/auth/stop-impersonating' && method === 'POST') {
-    const restored = endImpersonation(req);
+    const restored = await endImpersonation(req);
     if (!restored) return sendJson(res, 400, { success: false, error: 'Başka bir kullanıcı adına giriş yapılmamış.' });
     return sendJson(res, 200, { success: true }, { 'Set-Cookie': restored });
   }
 
-  // Current session user
   if (pathname === '/api/auth/me' && method === 'GET') {
-    const user = auth.getUserFromRequest(req);
+    const user = await auth.getUserFromRequest(req);
     if (!user) {
       return sendJson(res, 200, { authenticated: false, user: null });
     }
@@ -220,30 +224,30 @@ const server = http.createServer(async (req, res) => {
 
   // --- Admin: Kullanıcı Yönetimi (yalnızca yöneticiler) ---
   if (pathname.startsWith('/api/admin/')) {
-    const user = auth.getUserFromRequest(req);
+    const user = await auth.getUserFromRequest(req);
     if (!user) return sendJson(res, 401, { success: false, error: 'Giriş yapmalısınız.' });
     if (!auth.isAdmin(user)) return sendJson(res, 403, { success: false, error: 'Bu işlem için yönetici yetkisi gerekir.' });
 
     try {
       if (pathname === '/api/admin/users' && method === 'GET') {
-        return sendJson(res, 200, { success: true, users: admin.listUsers(), currentUserId: user.id });
+        return sendJson(res, 200, { success: true, users: await admin.listUsers(), currentUserId: user.id });
       }
 
       if (pathname === '/api/admin/users' && method === 'POST') {
         const body = await parseJsonBody(req);
-        return sendJson(res, 201, { success: true, user: admin.createUser(body) });
+        return sendJson(res, 201, { success: true, user: await admin.createUser(body) });
       }
 
       if (pathname === '/api/admin/transfer' && method === 'POST') {
         const body = await parseJsonBody(req);
-        return sendJson(res, 200, { success: true, ...admin.transfer(body) });
+        return sendJson(res, 200, { success: true, ...(await admin.transfer(body)) });
       }
 
       const impersonateMatch = pathname.match(/^\/api\/admin\/users\/([a-zA-Z0-9_-]+)\/impersonate$/);
       if (impersonateMatch && method === 'POST') {
         const adminToken = auth.parseCookies(req.headers['cookie']).sid;
         if (!adminToken) throw new Error('Bu işlem için tarayıcıdan giriş yapmalısınız.');
-        const result = admin.impersonate(impersonateMatch[1], user);
+        const result = await admin.impersonate(impersonateMatch[1], user);
         return sendJson(res, 200, { success: true, email: result.email }, {
           'Set-Cookie': [auth.createSessionCookie(result.token, 0.5), auth.createAdminReturnCookie(adminToken)]
         });
@@ -253,18 +257,18 @@ const server = http.createServer(async (req, res) => {
       if (userMatch) {
         const targetId = userMatch[1];
         if (userMatch[2] && method === 'POST') {
-          admin.logoutUser(targetId, user);
+          await admin.logoutUser(targetId, user);
           return sendJson(res, 200, { success: true });
         }
         if (!userMatch[2] && method === 'GET') {
-          return sendJson(res, 200, { success: true, ...admin.getUserDetail(targetId) });
+          return sendJson(res, 200, { success: true, ...(await admin.getUserDetail(targetId)) });
         }
         if (!userMatch[2] && method === 'PUT') {
           const body = await parseJsonBody(req);
-          return sendJson(res, 200, { success: true, user: admin.updateUser(targetId, body, user) });
+          return sendJson(res, 200, { success: true, user: await admin.updateUser(targetId, body, user) });
         }
         if (!userMatch[2] && method === 'DELETE') {
-          return sendJson(res, 200, { success: true, ...admin.deleteUser(targetId, user) });
+          return sendJson(res, 200, { success: true, ...(await admin.deleteUser(targetId, user)) });
         }
       }
       return sendJson(res, 404, { success: false, error: 'Bulunamadı.' });
@@ -275,16 +279,16 @@ const server = http.createServer(async (req, res) => {
 
   // --- Yedek (giriş gerekli): /api/backup/info özet, /api/backup zip indirir ---
   if (pathname === '/api/backup/info' && method === 'GET') {
-    const user = auth.getUserFromRequest(req);
+    const user = await auth.getUserFromRequest(req);
     if (!user) return sendJson(res, 401, { success: false, error: 'Giriş yapmalısınız.' });
-    return sendJson(res, 200, { success: true, ...backup.summary(user) });
+    return sendJson(res, 200, { success: true, ...(await backup.summary(user)) });
   }
 
   if (pathname === '/api/backup' && method === 'GET') {
-    const user = auth.getUserFromRequest(req);
+    const user = await auth.getUserFromRequest(req);
     if (!user) return sendJson(res, 401, { success: false, error: 'Giriş yapmalısınız.' });
     try {
-      const result = backup.createBackup(user);
+      const result = await backup.createBackup(user);
       res.writeHead(200, {
         'Content-Type': 'application/zip',
         'Content-Disposition': `attachment; filename="${result.filename}"`,
@@ -298,30 +302,46 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // --- Logo & Team Static Assets ---
-  if (pathname.startsWith('/uploads/logos/')) {
+  // --- Logo & Team Static Assets (served from Neon Object Storage) ---
+  if (pathname.startsWith('/uploads/logos/') && (method === 'GET' || method === 'HEAD')) {
     const filename = path.basename(pathname);
-    const filePath = path.join(teams.LOGOS_DIR, filename);
-    return serveStaticFile(res, filePath);
+    try {
+      const item = await storage.getLogo(filename);
+      if (!item) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('Logo bulunamadı');
+      }
+      res.writeHead(200, {
+        'Content-Type': item.contentType,
+        'Content-Length': item.buffer.length,
+        'Cache-Control': 'public, max-age=86400',
+        'Access-Control-Allow-Origin': '*'
+      });
+      return res.end(method === 'HEAD' ? undefined : item.buffer);
+    } catch (err) {
+      console.error('Logo okunurken hata:', err);
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Logo yüklenemedi');
+    }
   }
 
   // Get teams (user teams + default teams)
   if ((pathname === '/api/teams' || pathname === '/api/logos') && method === 'GET') {
-    const user = auth.getUserFromRequest(req);
-    const list = teams.getAllTeams(user ? user.id : null);
+    const user = await auth.getUserFromRequest(req);
+    const list = await teams.getAllTeams(user ? user.id : null);
     return sendJson(res, 200, { success: true, teams: list, logos: list });
   }
 
   // Create new team (User only)
   if ((pathname === '/api/teams' || pathname === '/api/logos') && method === 'POST') {
-    const user = auth.getUserFromRequest(req);
+    const user = await auth.getUserFromRequest(req);
     if (!user) {
       return sendJson(res, 401, { success: false, error: 'Takım eklemek için giriş yapmalısınız.' });
     }
     try {
       const body = await parseJsonBody(req);
       body.userId = user.id;
-      const newTeam = teams.saveTeam(body);
+      const newTeam = await teams.saveTeam(body);
       return sendJson(res, 201, { success: true, team: newTeam, logo: newTeam });
     } catch (err) {
       return sendJson(res, 400, { success: false, error: err.message });
@@ -331,14 +351,14 @@ const server = http.createServer(async (req, res) => {
   // Update existing team
   const teamPutMatch = pathname.match(/^\/api\/(?:teams|logos)\/([a-zA-Z0-9_-]+)$/);
   if (teamPutMatch && method === 'PUT') {
-    const user = auth.getUserFromRequest(req);
+    const user = await auth.getUserFromRequest(req);
     if (!user) {
       return sendJson(res, 401, { success: false, error: 'Giriş yapmalısınız.' });
     }
     try {
       const id = teamPutMatch[1];
       const body = await parseJsonBody(req);
-      const updated = teams.updateTeam(id, body, user.id);
+      const updated = await teams.updateTeam(id, body, user.id);
       return sendJson(res, 200, { success: true, team: updated, logo: updated });
     } catch (err) {
       return sendJson(res, 400, { success: false, error: err.message });
@@ -348,13 +368,13 @@ const server = http.createServer(async (req, res) => {
   // Delete team
   const teamDeleteMatch = pathname.match(/^\/api\/(?:teams|logos)\/([a-zA-Z0-9_-]+)$/);
   if (teamDeleteMatch && method === 'DELETE') {
-    const user = auth.getUserFromRequest(req);
+    const user = await auth.getUserFromRequest(req);
     if (!user) {
       return sendJson(res, 401, { success: false, error: 'Giriş yapmalısınız.' });
     }
     try {
       const id = teamDeleteMatch[1];
-      const deleted = teams.deleteTeam(id, user.id);
+      const deleted = await teams.deleteTeam(id, user.id);
       if (deleted) {
         return sendJson(res, 200, { success: true });
       }
@@ -366,37 +386,34 @@ const server = http.createServer(async (req, res) => {
 
   // --- Board Endpoints ---
 
-  // List all boards for the logged in user
   if (pathname === '/api/boards' && method === 'GET') {
-    const user = auth.getUserFromRequest(req);
+    const user = await auth.getUserFromRequest(req);
     if (!user) {
       return sendJson(res, 401, { success: false, error: 'Skorboardları görmek için giriş yapmalısınız.' });
     }
-    const userBoards = store.getAllBoardsSummary(user.id);
+    const userBoards = await store.getAllBoardsSummary(user.id);
     return sendJson(res, 200, userBoards);
   }
 
-  // Create new board
   if (pathname === '/api/boards' && method === 'POST') {
-    const user = auth.getUserFromRequest(req);
+    const user = await auth.getUserFromRequest(req);
     if (!user) {
       return sendJson(res, 401, { success: false, error: 'Skorboard oluşturmak için giriş yapmalısınız.' });
     }
     const body = await parseJsonBody(req);
-    const newBoard = store.createBoard(user.id, body);
+    const newBoard = await store.createBoard(user.id, body);
     return sendJson(res, 201, { success: true, boardId: newBoard.id, board: newBoard });
   }
 
-  // Delete board
   const boardDeleteMatch = pathname.match(/^\/api\/boards\/([a-zA-Z0-9_-]+)$/);
   if (boardDeleteMatch && method === 'DELETE') {
-    const user = auth.getUserFromRequest(req);
+    const user = await auth.getUserFromRequest(req);
     if (!user) {
       return sendJson(res, 401, { success: false, error: 'Giriş yapmalısınız.' });
     }
     const boardId = boardDeleteMatch[1];
     try {
-      const deleted = store.deleteBoard(boardId, user.id);
+      const deleted = await store.deleteBoard(boardId, user.id);
       if (deleted) return sendJson(res, 200, { success: true });
       return sendJson(res, 404, { success: false, error: 'Skorboard bulunamadı.' });
     } catch (err) {
@@ -404,76 +421,68 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Check whether a custom board code is free (owner only)
   const codeCheckMatch = pathname.match(/^\/api\/boards\/([a-zA-Z0-9_-]+)\/code-check$/);
   if (codeCheckMatch && method === 'GET') {
-    const user = auth.getUserFromRequest(req);
+    const user = await auth.getUserFromRequest(req);
     if (!user) return sendJson(res, 401, { success: false, error: 'Giriş yapmalısınız.' });
-    const board = store.getBoard(codeCheckMatch[1]);
+    const board = await store.getBoard(codeCheckMatch[1]);
     if (!board || board.userId !== user.id) {
       return sendJson(res, 403, { success: false, error: 'Yetkiniz yok.' });
     }
-    const code = new URL(req.url, 'http://x').searchParams.get('code');
-    return sendJson(res, 200, { success: true, ...store.checkBoardCode(board.id, code) });
+    const code = reqUrl.searchParams.get('code');
+    return sendJson(res, 200, { success: true, ...(await store.checkBoardCode(board.id, code)) });
   }
 
-  // Change a board's code (owner only)
   const codeChangeMatch = pathname.match(/^\/api\/boards\/([a-zA-Z0-9_-]+)\/code$/);
   if (codeChangeMatch && method === 'PUT') {
-    const user = auth.getUserFromRequest(req);
+    const user = await auth.getUserFromRequest(req);
     if (!user) return sendJson(res, 401, { success: false, error: 'Giriş yapmalısınız.' });
     try {
       const body = await parseJsonBody(req);
-      const board = store.renameBoard(codeChangeMatch[1], body.code, user.id);
+      const board = await store.renameBoard(codeChangeMatch[1], body.code, user.id);
       return sendJson(res, 200, { success: true, boardId: board.id });
     } catch (err) {
       return sendJson(res, 400, { success: false, error: err.message });
     }
   }
 
-  // Get specific board by ID (Used by OBS Overlays, Spectator Screen, Admin Control)
   const boardMatch = pathname.match(/^\/api\/board\/([a-zA-Z0-9_-]+)$/);
   if (boardMatch && method === 'GET') {
     const boardId = boardMatch[1];
-    const board = store.getBoard(boardId);
+    const board = await store.getBoard(boardId);
     if (!board) {
       return sendJson(res, 404, { success: false, error: 'Skorboard bulunamadı.' });
     }
     return sendJson(res, 200, store.serializeBoard(board));
   }
 
-  // Get specific board by Operator Token (Used by operator screen)
   const opBoardMatch = pathname.match(/^\/api\/board\/by-operator\/([a-zA-Z0-9_-]+)$/);
   if (opBoardMatch && method === 'GET') {
     const opToken = opBoardMatch[1];
-    const board = store.getBoardByOperatorToken(opToken) || store.getBoard(opToken);
+    const board = (await store.getBoardByOperatorToken(opToken)) || (await store.getBoard(opToken));
     if (!board) {
       return sendJson(res, 404, { success: false, error: 'Geçersiz veya süresi dolmuş operatör bağlantısı.' });
     }
     return sendJson(res, 200, { success: true, boardId: board.id, board: store.serializeBoard(board) });
   }
 
-  // Action on board (Unified handler: checks Owner Session vs Operator permissions)
   const actionMatch = pathname.match(/^\/api\/board\/([a-zA-Z0-9_-]+)\/action$/);
   if (actionMatch && method === 'POST') {
     const rawTarget = actionMatch[1];
     const body = await parseJsonBody(req);
     const { action, payload } = body;
 
-    const board = store.getBoard(rawTarget) || store.getBoardByOperatorToken(rawTarget);
+    const board = (await store.getBoard(rawTarget)) || (await store.getBoardByOperatorToken(rawTarget));
     if (!board) {
       return sendJson(res, 404, { success: false, error: 'Skorboard bulunamadı.' });
     }
 
     const boardId = board.id;
-    const user = auth.getUserFromRequest(req);
-
-    // Is the requester the logged-in owner of this board?
+    const user = await auth.getUserFromRequest(req);
     const isOwner = Boolean(user && (!board.userId || board.userId === user.id));
 
-    // Non-owners act as operators (only allowed scoring, timeouts, serves, undo, clock, set transitions)
-    const result = store.executeAction(boardId, action, payload, { isOwner, isOperator: !isOwner });
-    const updatedBoard = store.getBoard(boardId);
+    const result = await store.executeAction(boardId, action, payload, { isOwner, isOperator: !isOwner });
+    const updatedBoard = await store.getBoard(boardId);
     return sendJson(res, result.success ? 200 : 400, {
       ...result,
       board: updatedBoard ? store.serializeBoard(updatedBoard) : undefined
@@ -484,7 +493,7 @@ const server = http.createServer(async (req, res) => {
   const streamMatch = pathname.match(/^\/api\/board\/([a-zA-Z0-9_-]+)\/stream$/);
   if (streamMatch && method === 'GET') {
     const rawTarget = streamMatch[1];
-    const board = store.getBoard(rawTarget) || store.getBoardByOperatorToken(rawTarget);
+    const board = (await store.getBoard(rawTarget)) || (await store.getBoardByOperatorToken(rawTarget));
     const boardId = board ? board.id : rawTarget;
 
     res.writeHead(200, {
@@ -495,40 +504,34 @@ const server = http.createServer(async (req, res) => {
       'X-Accel-Buffering': 'no'
     });
 
-    store.addSseClient(boardId, res);
+    await store.addSseClient(boardId, res);
     return;
   }
 
   // --- Page Routes & Static Files ---
 
-  // API documentation
   if (pathname === '/docs/api' || pathname === '/docs/api/') {
     return serveStaticFile(res, path.join(PUBLIC_DIR, 'api-docs.html'));
   }
 
-  // Login Page
   if (pathname === '/login' || pathname === '/login.html') {
     return serveStaticFile(res, path.join(PUBLIC_DIR, 'login.html'));
   }
 
-  // Register Page
   if (pathname === '/register' || pathname === '/register.html') {
     return serveStaticFile(res, path.join(PUBLIC_DIR, 'register.html'));
   }
 
-  // Verify Email Page
   if (pathname === '/verify' || pathname === '/verify.html') {
     return serveStaticFile(res, path.join(PUBLIC_DIR, 'verify.html'));
   }
 
-  // Operator Controller Page (Simplified, password-free referee/scorer link)
   if (pathname.startsWith('/operate')) {
     return serveStaticFile(res, path.join(PUBLIC_DIR, 'operate.html'));
   }
 
-  // Admin Control Panel (Owner Only)
   if (pathname.startsWith('/control')) {
-    const user = auth.getUserFromRequest(req);
+    const user = await auth.getUserFromRequest(req);
     if (!user) {
       res.writeHead(302, { 'Location': '/login' });
       return res.end();
@@ -536,7 +539,7 @@ const server = http.createServer(async (req, res) => {
     const match = pathname.match(/^\/control\/([a-zA-Z0-9_-]+)$/);
     if (match) {
       const boardId = match[1];
-      const board = store.getBoard(boardId);
+      const board = await store.getBoard(boardId);
       if (board && board.userId && board.userId !== user.id) {
         res.writeHead(302, { 'Location': '/' });
         return res.end();
@@ -545,9 +548,8 @@ const server = http.createServer(async (req, res) => {
     return serveStaticFile(res, path.join(PUBLIC_DIR, 'control.html'));
   }
 
-  // Admin: Kullanıcı Yönetimi sayfası
   if (pathname === '/admin' || pathname === '/admin.html') {
-    const user = auth.getUserFromRequest(req);
+    const user = await auth.getUserFromRequest(req);
     if (!user) {
       res.writeHead(302, { 'Location': '/login' });
       return res.end();
@@ -559,24 +561,20 @@ const server = http.createServer(async (req, res) => {
     return serveStaticFile(res, path.join(PUBLIC_DIR, 'admin.html'));
   }
 
-  // OBS Overlay
   if (pathname.startsWith('/overlay')) {
     return serveStaticFile(res, path.join(PUBLIC_DIR, 'overlay.html'));
   }
 
-  // Live Spectator / Gym Scoreboard
   if (pathname.startsWith('/live') || pathname.startsWith('/board')) {
     return serveStaticFile(res, path.join(PUBLIC_DIR, 'live.html'));
   }
 
-  // Team & Logo Management Page
   if (pathname === '/teams' || pathname === '/teams.html' || pathname === '/logos' || pathname === '/logos.html') {
     return serveStaticFile(res, path.join(PUBLIC_DIR, 'teams.html'));
   }
 
-  // Root / Index — Authenticated: Dashboard, Guest: Hero Landing Page
   if (pathname === '/' || pathname === '/index.html') {
-    const user = auth.getUserFromRequest(req);
+    const user = await auth.getUserFromRequest(req);
     if (user) {
       return serveStaticFile(res, path.join(PUBLIC_DIR, 'index.html'));
     }
@@ -587,16 +585,56 @@ const server = http.createServer(async (req, res) => {
   const safePath = path.normalize(pathname).replace(/^(\.\.[\/\\])+/, '');
   const localFilePath = path.join(PUBLIC_DIR, safePath);
   serveStaticFile(res, localFilePath);
+}
+
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch((err) => {
+    console.error('İstek hatası:', err);
+    if (!res.headersSent) {
+      sendJson(res, 500, { success: false, error: 'Sunucu hatası.' });
+    } else if (!res.writableEnded) {
+      try { res.end(); } catch (e) {}
+    }
+  });
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`=================================================`);
-  console.log(`🏐 Voleybol Skorboard Sistemi Başlatıldı (Multi-User & SQLite)`);
-  console.log(`📡 Port: http://0.0.0.0:${PORT}`);
-  console.log(`🏠 Ana Panel (Dashboard): http://localhost:${PORT}/`);
-  console.log(`🔑 Giriş / Kayıt:        http://localhost:${PORT}/login`);
-  console.log(`🎛️ Yönetici Kumandası:    http://localhost:${PORT}/control/fenerbahce`);
-  console.log(`📺 OBS Overlay:          http://localhost:${PORT}/overlay/fenerbahce`);
-  console.log(`🏟️ Salon Ekranı:         http://localhost:${PORT}/live/fenerbahce`);
-  console.log(`=================================================`);
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n${signal} alındı, sunucu temiz kapatılıyor...`);
+  store.closeAllSseClients();
+  await new Promise((resolve) => {
+    server.close(() => resolve());
+    setTimeout(resolve, 4000).unref();
+  });
+  try {
+    await db.closeDb();
+  } catch (err) {
+    console.error('DB kapatma hatası:', err);
+  }
+  process.exit(0);
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
+async function start() {
+  await db.initDb();
+  await teams.initTeams();
+  await store.initStore();
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`=================================================`);
+    console.log(`🏐 Voleybol Skorboard Sistemi Başlatıldı (Cloud Run & Neon)`);
+    console.log(`📡 Port: http://0.0.0.0:${PORT}`);
+    console.log(`🗄️ Veritabanı: Neon Lakebase Postgres`);
+    console.log(`🖼️ Logo Depolama: ${storage.isObjectStorageEnabled() ? `Neon Object Storage (${storage.BUCKET})` : 'Yerel Disk'}`);
+    console.log(`=================================================`);
+  });
+}
+
+start().catch((err) => {
+  console.error('Başlatma hatası:', err);
+  process.exit(1);
 });
